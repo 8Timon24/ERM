@@ -1,0 +1,99 @@
+---
+format:
+  pdf:
+    fontsize: 10pt
+    geometry: margin=1.3cm
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \RedeclareSectionCommand[beforeskip=6pt,afterskip=2pt]{section}
+        \addtokomafont{section}{\large}
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+library(tidyverse)
+library(DHARMa)
+library(here)
+
+set.seed(1)
+
+d <- read_csv(here("data", "insects.csv"), show_col_types = FALSE) |>
+  rename(temperature = temperature_c)
+
+fit_pois <- glm(count ~ temperature, data = d, family = poisson(link = "log"))
+fit_nb   <- MASS::glm.nb(count ~ temperature, data = d)
+null_nb  <- MASS::glm.nb(count ~ 1, data = d)
+
+sim_pois <- simulateResiduals(fit_pois, n = 250, plot = FALSE)
+sim_nb   <- simulateResiduals(fit_nb,   n = 250, plot = FALSE)
+
+disp_pois <- testDispersion(sim_pois, plot = FALSE)
+disp_nb   <- testDispersion(sim_nb,   plot = FALSE)
+
+aic <- AIC(fit_pois, fit_nb, null_nb)
+d_aic <- aic["null_nb", "AIC"] - aic["fit_nb", "AIC"]
+
+b  <- unname(coef(fit_nb)["temperature"])
+ci <- unname(confint(fit_nb)["temperature", ])
+```
+
+**Homework 06: Overdispersed insect counts**
+
+## 1. Poisson GLM (log link): diagnostic failure
+
+The Poisson DHARMa dispersion ratio is `r round(disp_pois$statistic, 2)`
+(p `r format.pval(disp_pois$p.value, digits = 2)`), and the QQ plot deviates
+from the diagonal (Figure 1, top row). The Poisson model assumes Var(Y) = mu,
+but the counts are strongly **overdispersed** (raw mean `r round(mean(d$count), 1)`,
+variance `r round(var(d$count), 1)`), as is typical for clustered insects or
+unmeasured heterogeneity between traps. The model therefore simulates counts
+that are too tightly spread around the fitted mean. Its standard errors are too
+small and its p-values too optimistic.
+
+## 2. Negative binomial GLM (log link): re-diagnosis
+
+The negative binomial model has Var(Y) = mu + mu^2/theta, so the extra
+parameter theta (`r round(fit_nb$theta, 2)`) absorbs the overdispersion. The
+dispersion ratio is now `r round(disp_nb$statistic, 2)`
+(p = `r round(disp_nb$p.value, 2)`), and the residuals follow the uniform
+distribution well with no significant problems (Figure 1, bottom row).
+
+```{r}
+#| fig-height: 4.6
+#| fig-width: 7.6
+#| fig-cap: "DHARMa diagnostics. Top row: Poisson. Bottom row: negative binomial."
+par(mfrow = c(2, 2), mar = c(4, 4, 5, 1), cex = 0.7)
+plotQQunif(sim_pois, testOutliers = FALSE, testDispersion = FALSE,
+           main = "Poisson: QQ plot")
+plotResiduals(sim_pois, form = d$temperature, xlab = "Temperature (C)",
+              main = "", cex = 0.5)
+plotQQunif(sim_nb, testOutliers = FALSE, testDispersion = FALSE,
+           main = "Neg. binomial: QQ plot")
+plotResiduals(sim_nb, form = d$temperature, xlab = "Temperature (C)",
+              main = "", cex = 0.5)
+```
+
+## 3. Comparison with the null model and interpretation
+
+AIC (lower is better): Poisson `r round(aic["fit_pois", "AIC"], 1)`, negative
+binomial with temperature `r round(aic["fit_nb", "AIC"], 1)`, negative binomial
+null (intercept only) `r round(aic["null_nb", "AIC"], 1)`. The null uses the same
+distribution as the candidate, so the difference reflects only the effect of
+temperature. The candidate beats it by **Delta AIC = `r round(d_aic, 1)`**
+(a gap above about 10 is usually considered strong evidence), so temperature
+provides `r if (d_aic > 10) "substantial" else "little"` predictive signal
+beyond the baseline mean count of `r round(mean(d$count), 1)`.
+
+**Slope:** beta = `r round(b, 3)` on the log scale (95 % CI
+`r round(ci[1], 3)` to `r round(ci[2], 3)`). Because the link is log, effects
+are multiplicative: each **+1 °C multiplies the expected trap catch by
+exp(beta) = `r round(exp(b), 3)`** (95 % CI `r round(exp(ci[1]), 3)` to
+`r round(exp(ci[2]), 3)`), i.e. a change of `r round((exp(b) - 1) * 100, 1)` %
+per degree, so the absolute gain is larger at warmer temperatures. This
+describes the *mean* catch. Individual traps still vary a lot around it
+(theta = `r round(fit_nb$theta, 2)`), so temperature explains the trend but not
+all of the scatter.
