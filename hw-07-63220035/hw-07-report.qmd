@@ -1,0 +1,166 @@
+---
+format:
+  pdf:
+    papersize: a4
+    fontsize: 10pt
+    geometry:
+      - margin=1.2cm
+    fig-dpi: 300
+    fig-pos: "H"
+    colorlinks: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+**Homework 7 - 63220035** | Timon Bubnič
+
+```{r}
+#| include: false
+#Imports
+library(tidyverse)
+library(here)
+library(mice)
+library(patchwork)
+theme_set(theme_minimal(base_size = 8))
+
+#Load DATA
+data <- datasets::airquality
+
+# ---------------------------------------------------------------- 1. Missingness
+cs_na <- colSums(is.na(data))
+cm_na <- colMeans(is.na(data)) * 100
+missingness_table <- tibble(var = names(data), num_NA = cs_na, pct_NA = round(cm_na, 1))
+pattern <- md.pattern(data, plot = FALSE)
+n_both <- sum(is.na(data$Ozone) & is.na(data$Solar.R))
+
+p1 <- ggplot(missingness_table, aes(x = var, y = pct_NA)) + geom_col() +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  labs(x = NULL, y = "% missing", title = "")
+
+data_long <- data |>
+  mutate(vrstica = row_number()) |>
+  pivot_longer(cols = -vrstica, names_to = "var", values_to = "val") |>
+  mutate(manjka = is.na(val))
+
+p2 <- ggplot(data_long, aes(x = var, y = vrstica, fill = manjka)) +
+  geom_tile() +
+  scale_y_reverse() +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  scale_fill_manual(values = c("grey85", "firebrick"),
+                    labels = c("observed", "missing"), name = NULL) +
+  labs(x = NULL, y = "Row (time)", title = "Missing map")
+
+missing_by_month <- data |>
+  group_by(Month) |>
+  summarise(Ozone = 100 * mean(is.na(Ozone)),
+            Solar.R = 100 * mean(is.na(Solar.R))) |>
+  pivot_longer(cols = -Month, names_to = "var", values_to = "pct_NA")
+
+p3 <- ggplot(missing_by_month, aes(x = factor(Month), y = pct_NA, fill = var)) +
+  geom_col(position = "dodge") +
+  labs(x = "Month", y = "% missing", fill = NULL, title = "Missingness by month")
+
+worst <- missing_by_month |> filter(var == "Ozone") |> slice_max(pct_NA, n = 1)
+
+# ---------------------------------------------------------------- 1. Logistic regression
+data_ind <- data |>
+  mutate(M_ozone = as.integer(is.na(Ozone)))   # 1 = missing, 0 = observed
+
+fit_oz <- glm(M_ozone ~ Wind + Temp + factor(Month) + Day,
+              data = data_ind, family = binomial)
+
+d1  <- drop1(fit_oz, test = "Chisq")                          # LRT per predictor
+lrt <- anova(update(fit_oz, . ~ 1), fit_oz, test = "Chisq")   # full model vs. intercept only
+p_lrt <- lrt$`Pr(>Chi)`[2]
+p_txt <- if (p_lrt < 1e-4) "< 0.0001" else paste("=", round(p_lrt, 4))
+p_term <- setNames(d1$`Pr(>Chi)`[-1], rownames(d1)[-1])
+sig_terms <- paste(names(p_term)[p_term < 0.05], collapse = ", ")
+
+or_tab <- cbind(OR = exp(coef(fit_oz)), exp(confint(fit_oz)))  # odds ratios + 95% CI
+
+# ---------------------------------------------------------------- 1. Evaluation
+y     <- data_ind$M_ozone
+p_hat <- predict(fit_oz, type = "response")   # predicted P(missing)
+
+# Baseline: always predict the majority class
+base_acc <- max(mean(y), 1 - mean(y))
+
+# Model accuracy at threshold 0.5 + 95% CI
+pred  <- as.integer(p_hat > 0.5)
+acc   <- mean(pred == y)
+ci    <- acc + c(-1, 1) * 1.96 * sqrt(acc * (1 - acc) / length(y))
+
+cm <- table(predicted = pred, observed = y)   # confusion matrix
+spec <- cm[1, 1] / sum(cm[, 1])               # observed rows classified correctly
+sens <- cm[2, 2] / sum(cm[, 2])               # missing rows classified correctly
+
+# AUC (threshold-free): P(random missing row gets higher p_hat than random observed row)
+r   <- rank(p_hat)
+n1  <- sum(y == 1); n0 <- sum(y == 0)
+auc <- (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+# ---------------------------------------------------------------- 2. Boot-MI vs complete-case
+set.seed(1)
+B <- 200
+n <- nrow(data)
+
+# Gamma GLM (log link); returns the Wind and Temp slopes
+fit_gamma <- function(d) {
+  coef(glm(Ozone ~ Wind + Temp, family = Gamma(link = "log"), data = d))[c("Wind", "Temp")]
+}
+
+boot_mi <- boot_cc <- matrix(NA_real_, B, 2, dimnames = list(NULL, c("Wind", "Temp")))
+
+for (b in 1:B) {
+  d_b <- data[sample.int(n, replace = TRUE), ]          # bootstrap resample
+
+  # Boot-MI: one imputation (m = 1), so "averaging within replicate" is just the single fit
+  boot_mi[b, ] <- fit_gamma(complete(mice(d_b, m = 1, method = "pmm", printFlag = FALSE)))
+
+  # Complete-case: same resample, drop rows instead of imputing
+  boot_cc[b, ] <- fit_gamma(drop_na(d_b, Ozone, Wind, Temp))
+}
+
+# Point estimate = mean of bootstrap estimates, 95% percentile CI
+summ <- function(M) {
+  ci <- apply(M, 2, quantile, probs = c(0.025, 0.975))
+  round(data.frame(estimate = colMeans(M), lower = ci[1, ], upper = ci[2, ],
+                   width = ci[2, ] - ci[1, ]), 4)
+}
+
+s_mi <- summ(boot_mi)
+s_cc <- summ(boot_cc)
+res  <- rbind(`Boot-MI` = s_mi, `Complete-case` = s_cc)
+```
+
+**Missingness.** Only `Ozone` (`r cs_na["Ozone"]` of `r nrow(data)` rows, `r round(cm_na["Ozone"], 1)`%) and `Solar.R` (`r cs_na["Solar.R"]`, `r round(cm_na["Solar.R"], 1)`%) have missing values; `r sum(complete.cases(data))` rows are complete and `r n_both` rows miss both. In the pattern table each row is a pattern (left: number of rows, right: number of missing variables; 1 = observed, 0 = missing). `Ozone` is missing most often in month `r worst$Month` (`r round(worst$pct_NA)`% of that month's rows), so the gaps are clustered in time.
+
+```{r}
+print(pattern)
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 2.6
+(p1 | p2 | p3) & theme(legend.position = "bottom")
+```
+
+**Logistic regression for the `Ozone` missingness indicator.** `M_ozone` (1 = missing) is regressed on `Wind`, `Temp`, `factor(Month)` and `Day`. Odds ratios with 95% profile CIs:
+
+```{r}
+print(round(or_tab, 3))
+```
+
+The likelihood-ratio test against the intercept-only model gives p `r p_txt`; the per-term LRTs are significant (p < 0.05) for: `r sig_terms`.
+
+**Evaluation.** Accuracy is `r round(100 * acc, 1)`% (95% CI `r round(100 * ci[1], 1)`% to `r round(100 * ci[2], 1)`%) against a majority-class baseline of `r round(100 * base_acc, 1)`%, and the AUC is `r round(auc, 2)`. The model classifies `r round(100 * spec)`% of observed and `r round(100 * sens)`% of missing rows correctly. This is well above what would be expected if missingness were unrelated to the covariates, so we reject MCAR and conclude that the data are consistent with MAR. These measures are in-sample and thus somewhat optimistic. MAR cannot be verified from the observed data: missingness could also depend on the unobserved Ozone values themselves (MNAR), and MAR and MNAR models can fit the observed data equally well, so this can only be addressed with external knowledge or a sensitivity analysis.
+
+**Boot-MI vs. complete-case** (B = `r B`, Gamma regression with log link, point estimate = mean of bootstrap estimates, 95% percentile CI).
+
+```{r}
+print(res)
+```
+
+The slope estimates are very similar (Wind: `r round(s_mi["Wind", "estimate"], 3)` vs. `r round(s_cc["Wind", "estimate"], 3)`; Temp: `r round(s_mi["Temp", "estimate"], 3)` vs. `r round(s_cc["Temp", "estimate"], 3)`), i.e. about `r round(100 * (1 - exp(s_mi["Wind", "estimate"])))`% lower expected Ozone per unit of Wind and `r round(100 * (exp(s_mi["Temp", "estimate"]) - 1))`% higher per degree of Temp, and in both methods the intervals exclude zero. The Boot-MI interval for Temp is `r round(100 * (s_mi["Temp", "width"] / s_cc["Temp", "width"] - 1))`% wider (`r s_mi["Temp", "width"]` vs. `r s_cc["Temp", "width"]`), while for Wind the widths are almost identical (`r s_mi["Wind", "width"]` vs. `r s_cc["Wind", "width"]`). The extra width is imputation uncertainty: Wind and Temp are fully observed and the imputation model is consistent with the analysis model, so imputed rows add noise rather than information about the Ozone--covariate relationship. The similarity of the estimates suggests that the dependence of missingness on Month does not materially bias the complete-case slopes.
